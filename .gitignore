@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local data & secrets
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+credentials.json
+tokens/
+
+# Frontend (when added)
+node_modules/
+.next/
+dist/
+
+# OS
+.DS_Store
+Thumbs.db
