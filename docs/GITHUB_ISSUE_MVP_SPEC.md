@@ -1,5 +1,10 @@
 # MVP Build Spec: Domain-Agnostic AI Mastery Engine (v0.1)
 
+The headless engine and companion REST API are implemented. Offline tests cover
+the tutoring gates and use a mock provider for the MCP learning cycle across
+three domains. Signed-in provider trials, expert depth review, the companion web
+UI, and the 14-day retention study remain open.
+
 ## 1. Vision & Problem Statement
 
 AI has transformed drafting, coding, and synthesis by removing friction—but **learning requires productive cognitive friction**. Existing chatbots fail as learning tools because they dump shallow "tutorial median" summaries, cave to sycophancy, lack persistent memory of what a learner actually understands, and leave learners afraid of *unknown unknowns* (forcing them back to entire books or 40-hour courses even when they only need targeted, production-grade depth).
@@ -13,10 +18,17 @@ AI has transformed drafting, coding, and synthesis by removing friction—but **
 ## 2. Core Functional Requirements
 
 ### A. Domain-Agnostic Goal-to-Graph Compiler & Depth Architecture
-- Accept a user goal (`title`, `domain`, `target_outcome`) and optional primary grounding sources (local PDFs, Markdown files, RFCs, URLs, or local repo paths).
+- Accept a user goal (`title`, `domain`, `target_outcome`) and optional primary grounding sources (local PDFs, Markdown and code files, or
+  public HTTPS URLs, including RFCs). Local files must reside under the configured
+  source directory. For a textbook PDF, choose an explicit range such as
+  `textbook.pdf#pages=220-260`. A range can cover up to 60 pages, and each source
+  contributes up to 18,000 extracted characters.
 - Compile a bounded **6–15 node Prerequisite DAG** (`concept_nodes`, `concept_edges`) with explicit target depth per node (`awareness`, `working`, `deep_mastery`).
 - **Canonical Syllabus Anchoring:** Never generate Concept Specs solely from bare LLM weights. Ground specs in uploaded primary sources or multi-source triangulation (textbook TOCs, RFCs, postmortems, university syllabi).
-- **Adversarial Depth Auditor:** Before marking a `ConceptSpec` ready (`depth_audited = 1`), run a second adversarial pass that identifies *"tutorial lies"* (happy-path oversimplifications), injects real failure modes/boundary conditions, and writes 2+ oral-exam-grade attack questions.
+- **Adversarial Depth Auditor:** Before marking a `ConceptSpec` ready (`depth_audited = 1`), run a second adversarial pass that identifies *"tutorial lies"* (happy-path oversimplifications), injects real failure modes/boundary conditions, and writes at least two distinct oral-exam probes. Run up to three node
+  audits concurrently. On rejection, allow one revision informed by the audit,
+  then audit again. Save successful steps so identical requests can resume
+  after a failure. Publish the goal and ledger only after all nodes pass.
 - **Explicit Coverage Ledger:** Populate `coverage_ledger` with three buckets:
   - `in_scope` (linked to nodes + source citations)
   - `intentionally_deferred` (explicitly excluded with rationale; user can promote into scope)
@@ -26,20 +38,46 @@ AI has transformed drafting, coding, and synthesis by removing friction—but **
 ### B. Hard-Coded Learning Science (Deterministic FSM)
 Implement and enforce the following in application code (`contracts/fsm.py`), **never** via system prompt alone:
 1. **Attempt-Before-Explain Gate (Productive Failure):** `start_node_session` locks full ConceptSpec explanations until the learner submits a non-trivial prediction/mental-model attempt (`>= 20` chars).
-2. **Atomic Cognitive Load Budget:** Teaching steps deliver 1 core mental model, key invariants, 1 worked example, and boundary conditions before requiring active output.
-3. **Deterministic Hint Ladder (0–3):** Hints escalate cleanly (analogy → targeted sub-question → scaffolded outline). Reaching level 3 or revealing the answer marks `assisted = 1` and blocks mastery progression.
+2. **Atomic Cognitive Load Budget:** Teaching steps deliver 1 core mental model, key invariants, 1 worked example, and one boundary condition before requiring active output. Resuming
+   `start_node_session` during the unlocked teaching stage restores the lesson.
+   Learner-facing study responses omit private oral-exam questions.
+3. **Deterministic Hint Ladder (0–3):** Hints escalate from analogy to targeted sub-question to scaffolded
+   outline. Tie guidance to the concept and use a prior misconception,
+   boundary condition, or invariant when appropriate to the hint level. Reaching level 3 or revealing the answer marks `assisted = 1` and blocks mastery progression.
 4. **Decoupled Non-Conversational Rubric Grader:** Grading runs in a separate call returning strict `RubricGraderOutput` JSON (`covered_invariants`, `missing_invariants`, `detected_misconceptions`, `upstream_prereq_gap_slug`, `fsrs_rating`).
-5. **Prerequisite Drop-Down:** If grading detects an upstream prerequisite gap, pause the parent node (`suspended_parent_node_id`), repair the prerequisite, and return automatically.
+5. **Prerequisite Drop-Down:** If grading detects an upstream prerequisite gap, pause the parent node (`suspended_parent_node_id`), repair the prerequisite, and return automatically. An unassisted Feynman,
+   Spot-the-Flaw, or Transfer pass can close the repair on the same day while
+   preserving an existing provisional timestamp. A repair pass cannot grant
+   mastery.
 6. **Two-Stage Delayed Mastery Lock:** Passing on Day 1 grants `provisional` only. Promotion to `mastered` requires passing a fresh, unassisted `transfer_challenge` or `spot_the_flaw` probe after a minimum **72-hour spacing gap**.
 
 ### C. Graph-Native Learner Memory (FSRS-6 + Misconceptions)
 - Integrate `py-fsrs` (`fsrs>=6.0.0`) directly onto `learner_node_state` rows in SQLite (`db/schema.sql`).
-- Persist `fsrs_stability`, `fsrs_difficulty`, `fsrs_due_at`, `fsrs_card_json`, `mastery_probability`, and structured `misconception_logs`.
-- Generate **interleaved daily review queues** mixing due/decaying nodes with 1–2 conceptually adjacent nodes and explicitly injecting unresolved misconceptions into new probes.
+- Persist `fsrs_stability`, `fsrs_difficulty`, `fsrs_due_at`, `fsrs_card_json`, `mastery_probability`, and structured `misconception_logs`. Normalize injected, timezone-aware
+  timestamps to UTC. Count an FSRS lapse only when a card already in the
+  Review state receives an Again rating.
+- Generate **interleaved daily review queues** mixing due or decaying nodes with an eligible adjacent concept when one
+  is available. Include unresolved misconceptions with review items and in
+  the grading context.
 
 ### D. Zero-API-Key Consumer Subscription Support
-- **v0.1 Primary Path — FastMCP Server (`fastmcp>=4.0`):** Expose the tools in `contracts/mcp_tools.json` so users connect their existing **ChatGPT**, **Claude**, or **Gemini** subscriptions directly to Mastery Engine with zero API keys and zero ToS risk.
-- **Local-First Provider Adapters (for Background Compiler / Depth Auditor / Isolated Grader):** Support external CLI delegation (`claude` CLI / `gemini` CLI subprocesses) and optional API key mode, with strict billing isolation (`never_fallback_to_paid_api = 1`) and explicit user consent (`provider_consent`) before running multi-call background tasks.
+- **FastMCP transport (`fastmcp>=4.0`):** Expose the tools in
+  [the MCP contract](../contracts/mcp_tools.json), including `list_goals` and
+  `get_goal_graph` for discovery across chats. Support local stdio and loopback
+  Streamable HTTP. Verify the full learning cycle with a compatible consumer client
+  and subscription during live acceptance. Hosted clients require a reachable,
+  authenticated deployment.
+- **Local provider adapters:** Use a separately authenticated Claude Code or
+  Gemini CLI subprocess for compilation, depth auditing, and isolated grading.
+  Run each call in an empty temporary directory. Request structured output
+  from Claude and extract the JSON object from Gemini or API text before strict
+  validation. Check CLI access with `--check-provider`; account eligibility and
+  non-interactive authentication require live verification. Gemini CLI and
+  Antigravity CLI are distinct, and this adapter invokes `gemini`.
+- **Consent and billing:** Keep paid API mode opt-in. Record provider-specific
+  consent in `provider_consent` before multi-call goal creation or coverage
+  promotion. Grant or revoke compilation consent with `--allow-compilation`
+  or `--disallow-compilation`.
 
 ---
 
@@ -56,37 +94,42 @@ Implement and enforce the following in application code (`contracts/fsm.py`), **
 Starter specifications already committed in this repo:
 - `AGENTS.md` — Non-negotiable engineering & pedagogical invariants.
 - `ARCHITECTURE.md` — Full module design and subscription auth patterns.
-- `db/schema.sql` — Validated SQLite schema (10 tables + indexes).
-- `contracts/schemas.py` — Pydantic v2 contracts (`ConceptSpec`, `CoverageLedgerEntry`, `DepthAuditReport`, `RubricGraderOutput`).
+- `db/schema.sql` — SQLite schema for tutoring state, evidence, provider consent, and compilation checkpoints.
+- `contracts/schemas.py` — Pydantic v2 contracts (`ConceptSpec`, `CoverageLedgerEntry`, `AuditedSpec`, `RubricGraderOutput`).
 - `contracts/fsm.py` — Deterministic Tutoring FSM with runnable self-tests.
 - `contracts/mcp_tools.json` — MCP server tool definitions.
 - `evals/adversarial_eval_rubric.md` — 5 mandatory adversarial pass/fail evals.
 
-**Stack:** Python 3.12+, FastAPI, Pydantic v2, SQLite (`aiosqlite`), `fsrs>=6.0.0`, `fastmcp>=4.0.0`, `pytest`. Companion UI (Milestone 3): Next.js + React Flow.
+**Stack:** Python 3.12+, FastAPI, Pydantic v2, SQLite WAL mode (Python `sqlite3`), `fsrs>=6.0.0`, `fastmcp>=4.0.0`, `pytest`. Companion UI (Milestone 3): Next.js + React Flow.
 
 ---
 
 ## 5. Phased Implementation Milestones (AI-Agent Execution Plan)
 
 ### Milestone 1: Persistence, FSRS-6 Service & Deterministic FSM (Days 1–2)
-- [ ] Implement SQLite repository layer executing `db/schema.sql` with injected UTC clock support.
-- [ ] Wrap `contracts/fsm.py` in a `TutoringService` enforcing all pedagogical gates and persisting `verification_attempts` + `misconception_logs`.
-- [ ] Integrate `py-fsrs` (FSRS-6) Scheduler updating `learner_node_state` on every graded attempt and computing interleaved due queues.
-- [ ] Implement FastMCP server exposing all 7 tools in `contracts/mcp_tools.json`.
-- [ ] Unit test suite passing 100% offline (`pytest`, `ruff`, `mypy`).
+- [x] Implement SQLite repository layer executing `db/schema.sql` with injected UTC clock support.
+- [x] Wrap `contracts/fsm.py` in a `TutoringService` enforcing all pedagogical gates and persisting `verification_attempts` + `misconception_logs`.
+- [x] Integrate `py-fsrs` (FSRS-6) Scheduler updating `learner_node_state` on every graded attempt and computing interleaved due queues.
+- [x] Implement FastMCP server exposing all nine tools in `contracts/mcp_tools.json`.
+- [x] Unit test suite passing 100% offline (`pytest`, `ruff`, `mypy`).
 
 ### Milestone 2: Compiler, Depth Auditor, Provider Adapters & Adversarial Evals (Days 3–5)
-- [ ] Implement pluggable LLM adapter interface with (a) `ClaudeCLIDelegationAdapter` / `GeminiCLIDelegationAdapter`, (b) mock test adapter, and (c) optional API adapter with strict billing isolation.
-- [ ] Implement local source ingestion (Markdown, PDF text extraction, local code files, URL fetch) for canonical grounding.
-- [ ] Implement `GoalCompilerService` (DAG + Coverage Ledger) and adversarial `DepthAuditorService`.
-- [ ] Implement isolated `RubricGraderService` validating strict `RubricGraderOutput` JSON.
-- [ ] Implement and pass all 5 automated/semi-automated tests in `evals/adversarial_eval_rubric.md` across 3 domains (Software Engineering, Economics/Quantitative, General Systems).
+- [x] Implement pluggable LLM adapter interface with (a) `ClaudeCLIDelegationAdapter` / `GeminiCLIDelegationAdapter`, (b) mock test adapter, and (c) optional API adapter with strict billing isolation.
+- [x] Implement local source ingestion (Markdown, PDF text extraction, local code files, URL fetch) for canonical grounding.
+- [x] Implement `GoalCompilerService` (DAG + Coverage Ledger) and adversarial `DepthAuditorService`.
+- [x] Implement isolated `RubricGraderService` validating strict `RubricGraderOutput` JSON.
+- [x] Exercise the headless workflow in offline MCP integration tests with a mock provider across Software Engineering, Economics, and General Systems.
+- [ ] Verify signed-in, non-interactive CLI access and complete the five adversarial evaluations in [the evaluation rubric](../evals/adversarial_eval_rubric.md), including live grader trials and human depth scoring.
 
 ### Milestone 3: Companion Mind Map Web UI (Days 6–9)
-- [ ] Expose clean FastAPI REST endpoints backing the companion dashboard.
+
+Start the Next.js and React Flow UI after Milestones 1 and 2 pass the unit tests
+and adversarial evaluations.
+
+- [x] Expose clean FastAPI REST endpoints backing the companion dashboard.
 - [ ] Build minimal Next.js + React Flow UI showing:
   - Interactive prerequisite graph color-coded by status (`locked`, `available`, `in_progress`, `provisional`, `mastered`, `decaying`).
-  - Inspectable Concept Spec drawer with source citations and tutorial-lie callouts.
+  - Gated Concept Spec drawer with source citations and tutorial-lie callouts during the unlocked teaching stage.
   - Interactive Coverage Ledger view with one-click promotion of `intentionally_deferred` topics into scope.
   - Daily interleaved FSRS-6 review queue + 60-second MCP setup guide for ChatGPT, Claude, and Gemini.
 
