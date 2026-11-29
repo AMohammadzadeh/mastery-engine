@@ -4,7 +4,7 @@ import hashlib
 import sqlite3
 from datetime import datetime, timedelta
 
-from fsrs import Card, Rating, Scheduler
+from fsrs import Card, Rating, Scheduler, State
 
 from contracts.fsm import MIN_MASTERY_SPACING_HOURS, NodeSessionState
 from contracts.schemas import MasteryStatus, ReviewItem
@@ -49,7 +49,7 @@ def record_review(
     else:
         digest = hashlib.sha256(f"{user_id}\0{state.node_id}".encode()).digest()
         card = Card(card_id=int.from_bytes(digest[:8]), due=now)
-    was_scheduled = card.stability is not None
+    was_review = card.state == State.Review
     card, _ = SCHEDULER.review_card(card, rating, review_datetime=now)
     if state.mastery_status == MasteryStatus.PROVISIONAL and state.provisional_passed_at:
         earliest = state.provisional_passed_at + timedelta(hours=MIN_MASTERY_SPACING_HOURS)
@@ -65,7 +65,7 @@ def record_review(
         (
             card.to_json(), card.stability, card.difficulty, card.due.isoformat(),
             now.isoformat(), probability,
-            was_scheduled and rating == Rating.Again, user_id, state.node_id,
+            was_review and rating == Rating.Again, user_id, state.node_id,
         ),
     )
 

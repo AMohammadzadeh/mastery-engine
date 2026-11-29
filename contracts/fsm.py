@@ -154,6 +154,21 @@ class TutoringFSM:
             reason = "assisted_attempt_blocks_promotion" if assisted else "failed_rubric_invariants"
             return state, reason
 
+        if state.suspended_parent_node_id is not None:
+            if primitive not in (
+                VerificationPrimitive.FEYNMAN_PROBE, VerificationPrimitive.SPOT_THE_FLAW,
+                VerificationPrimitive.TRANSFER_CHALLENGE,
+            ):
+                raise PedagogicalGateError("Complete a verification probe to repair the prerequisite.")
+            if state.mastery_status in (MasteryStatus.AVAILABLE, MasteryStatus.IN_PROGRESS):
+                state.mastery_status = MasteryStatus.PROVISIONAL
+                state.provisional_passed_at = now
+            state.fsm_stage = (
+                FSMStage.PROVISIONAL_WAIT if state.mastery_status == MasteryStatus.PROVISIONAL
+                else FSMStage.MASTERED_REVIEW
+            )
+            return state, "prerequisite_repaired"
+
         # Passed unassisted! Check whether this is Day-1 Provisional or Delayed Mastery Proof.
         if state.mastery_status in (MasteryStatus.AVAILABLE, MasteryStatus.IN_PROGRESS):
             state.mastery_status = MasteryStatus.PROVISIONAL

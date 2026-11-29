@@ -1,6 +1,8 @@
 import json
-from datetime import UTC, datetime, timedelta
+from collections import Counter
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier, Lock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,21 +16,25 @@ from mastery_engine.rest import create_app
 from mastery_engine.server import create_server
 
 CASES = [
-    ("Software engineering", "Snapshot isolation", "Write skew can occur on disjoint rows."),
-    ("Economics", "Causal inference", "Confounding can bias an observational estimate."),
-    ("General systems", "Bayesian inference", "The posterior depends on the base rate."),
+    ("Software engineering", "Snapshot isolation", "Write skew can occur on disjoint rows.", True),
+    ("Economics", "Causal inference", "Confounding can bias an observational estimate.", False),
+    ("General systems", "Bayesian inference", "The posterior depends on the base rate.", False),
 ]
 
 
-@pytest.mark.parametrize(("domain", "topic", "invariant"), CASES)
+@pytest.mark.parametrize(("domain", "topic", "invariant", "exercise_checkpoint"), CASES)
 @pytest.mark.asyncio
 async def test_mcp_learning_cycle(
-    tmp_path: Path, domain: str, topic: str, invariant: str,
+    tmp_path: Path, domain: str, topic: str, invariant: str, exercise_checkpoint: bool,
 ) -> None:
     source_path = tmp_path / "notes.md"
     source_path.write_text(f"# {topic}\n{invariant}", encoding="utf-8")
-    now = datetime(2026, 11, 29, tzinfo=UTC)
+    now = datetime(2026, 11, 29, 3, 30, tzinfo=timezone(timedelta(hours=3, minutes=30)))
     retry_prompts: list[str] = []
+    audit_calls: Counter[str] = Counter()
+    counts_lock = Lock()
+    first_audits = Barrier(3, timeout=5)
+    revision_calls: list[str] = []
     evidence_rule = "A transfer answer must describe how the changed assumption affects the outcome."
 
     def spec(index: int) -> dict[str, object]:
@@ -73,10 +79,20 @@ async def test_mcp_learning_cycle(
             })
         if prompt.startswith("Compile one"):
             return json.dumps({"spec": spec(6), "prerequisites": ["concept-5"]})
+        if prompt.startswith("Revise this concept"):
+            revision_calls.append(payload["spec"]["node_slug"])
+            return json.dumps(payload["spec"])
         if prompt.startswith("Independently audit"):
             assert invariant in payload["sources"][0]["text"]
+            slug = payload["spec"]["node_slug"]
+            with counts_lock:
+                audit_calls[slug] += 1
+                count = audit_calls[slug]
+            if exercise_checkpoint and count == 1 and slug in {"concept-0", "concept-1", "concept-2"}:
+                first_audits.wait()
+            passed = not (exercise_checkpoint and slug == "concept-5" and count <= 2)
             return json.dumps({
-                "passed": True, "spec": payload["spec"],
+                "passed": passed, "spec": payload["spec"],
                 "audit_notes": "Reviewed the source and the boundary condition.",
             })
         retry_prompts.append(prompt)
@@ -94,15 +110,32 @@ async def test_mcp_learning_cycle(
     repository = Repository(tmp_path / "engine.db")
     repository.initialize()
     engine = MasteryEngine(repository, MockAdapter(respond), lambda: now, tmp_path)
+    engine.compiler.set_compilation_consent(True)
     server = create_server(engine)
     async with Client(server) as client:
         contract_path = Path(__file__).resolve().parents[1] / "contracts/mcp_tools.json"
         expected = {tool["name"] for tool in json.loads(contract_path.read_text())["tools"]}
         assert {tool.name for tool in await client.list_tools()} == expected
-        goal = (await client.call_tool("create_learning_goal", {
+        goal_input = {
             "title": topic, "domain": domain, "target_outcome": "Explain the relevant failure mode.",
             "source_uris_or_paths": ["notes.md"],
-        })).data
+        }
+        if exercise_checkpoint:
+            failed_compilation = await client.call_tool(
+                "create_learning_goal", goal_input, raise_on_error=False,
+            )
+            assert failed_compilation.is_error
+            assert engine.goals() == []
+        goal = (await client.call_tool("create_learning_goal", goal_input)).data
+        if exercise_checkpoint:
+            assert revision_calls == ["concept-5"]
+            assert audit_calls == Counter({f"concept-{i}": 1 for i in range(5)}) | Counter({"concept-5": 3})
+        discovered = (await client.call_tool("list_goals", {})).data
+        assert [item.id for item in discovered] == [goal.id]
+        graph = (await client.call_tool("get_goal_graph", {"goal_id": goal.id})).data
+        assert graph[0].mastery_status == "available"
+        assert graph[1].prerequisites == [graph[0].id]
+        assert graph[1].mastery_status == "locked"
         ledger = (await client.call_tool("inspect_coverage_ledger", {"goal_id": goal.id})).data
         assert len(ledger) == 10
         assert sum(item.bucket == "intentionally_deferred" for item in ledger) == 3
@@ -111,6 +144,7 @@ async def test_mcp_learning_cycle(
         node = {"node_id": first.node_id}
         prediction = (await client.call_tool("start_node_session", node)).data
         assert prediction.prediction_prompt
+        assert prediction.lesson is None
         assert invariant not in str(prediction)
         web = TestClient(create_app(engine))
         spec_url = f"/nodes/{first.node_id}/spec"
@@ -131,7 +165,12 @@ async def test_mcp_learning_cycle(
             "user_response": "I expect the original assumptions control the observed outcome.",
         })).data
         assert invariant in lesson.invariants
-        assert invariant in web.get(spec_url).json()["invariants"]
+        async with Client(server) as reconnected:
+            resumed = (await reconnected.call_tool("start_node_session", node)).data
+            assert resumed.lesson.invariants == lesson.invariants
+        public_spec = web.get(spec_url).json()
+        assert invariant in public_spec["invariants"]
+        assert "oral_exam_questions" not in public_spec
         failed = (await client.call_tool("submit_verification_response", verification)).data
         assert failed.reason == "failed_rubric_invariants"
         assert "Correct these validation errors" in retry_prompts[1]
@@ -158,7 +197,14 @@ async def test_mcp_learning_cycle(
         })).data
         assert next(item for item in promoted if item.id == deferred.id).bucket == "in_scope"
         assert len(engine.graph(goal.id)) == 7
+        valid_clock, now = now, now.replace(tzinfo=None)
+        with pytest.raises(ValueError, match="timezone-aware"):
+            engine.graph(goal.id)
+        with pytest.raises(ValueError, match="timezone-aware"):
+            engine.compiler.create(GoalRequest.model_validate(goal_input), ["notes.md"])
+        now = valid_clock
     with repository.transaction(write=False) as connection:
+        assert connection.execute("SELECT created_at FROM goals").fetchone()[0] == "2026-11-29T00:00:00+00:00"
         assert connection.execute("SELECT COUNT(*) FROM concept_specs WHERE depth_audited=1").fetchone()[0] == 7
         assert connection.execute("SELECT COUNT(*) FROM misconception_logs").fetchone()[0] == 1
 
@@ -171,8 +217,33 @@ def test_unavailable_provider_output_does_not_persist_goal(tmp_path: Path) -> No
     engine = MasteryEngine(
         repository, MockAdapter(lambda _: "{}"), lambda: datetime(2026, 11, 29, tzinfo=UTC), tmp_path,
     )
+    engine.compiler.set_compilation_consent(True)
     with pytest.raises(ProviderError, match="invalid CurriculumDraft twice"):
         engine.compiler.create(GoalRequest(
             title="Example", domain="Systems", target_outcome="Explain the mechanism.",
         ), ["notes.md"])
     assert engine.goals() == []
+
+
+def test_compilation_consent_is_required_before_provider_calls(tmp_path: Path) -> None:
+    repository = Repository(tmp_path / "engine.db")
+    repository.initialize()
+    calls: list[str] = []
+
+    def respond(prompt: str) -> str:
+        calls.append(prompt)
+        return "{}"
+
+    engine = MasteryEngine(
+        repository, MockAdapter(respond), lambda: datetime(2026, 11, 29, tzinfo=UTC),
+    )
+    goal = GoalRequest(title="Example", domain="Systems", target_outcome="Explain the mechanism.")
+    with pytest.raises(ProviderError, match="requires local consent"):
+        engine.compiler.create(goal, [])
+    with pytest.raises(ProviderError, match="requires local consent"):
+        engine.compiler.promote("goal", "topic")
+    engine.compiler.set_compilation_consent(True)
+    engine.compiler.set_compilation_consent(False)
+    with pytest.raises(ProviderError, match="requires local consent"):
+        engine.compiler.create(goal, [])
+    assert calls == []

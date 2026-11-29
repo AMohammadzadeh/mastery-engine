@@ -3,7 +3,7 @@
 import json
 import sqlite3
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime
 from uuid import uuid4
 
 from fsrs import Rating
@@ -26,6 +26,7 @@ from mastery_engine.repository import (
     require_node,
     save_session,
     session_revision,
+    utc_datetime,
 )
 from mastery_engine.scheduling import is_decaying, record_review, review_queue
 
@@ -45,10 +46,7 @@ class TutoringService:
         self.user_id = user_id
 
     def _now(self) -> datetime:
-        now = self.clock()
-        if now.utcoffset() is None:
-            raise ValueError("The tutoring clock must return a timezone-aware datetime.")
-        return now.astimezone(UTC)
+        return utc_datetime(self.clock())
 
     def start_node_session(self, node_id: str) -> SessionView:
         with self.repository.transaction() as connection:
@@ -103,6 +101,10 @@ class TutoringService:
             return SessionView(
                 node_id=node_id, stage=state.fsm_stage, mastery_status=state.mastery_status,
                 prediction_prompt=prompt, repair_node_id=repair["node_id"] if repair else None,
+                lesson=self._unlocked_lesson(connection, state) if (
+                    state.fsm_stage == FSMStage.TEACH_ATOMIC and state.explanation_unlocked
+                    and state.attempt_count_current_stage > 0
+                ) else None,
             )
 
     def submit_prediction_attempt(self, node_id: str, user_response: str) -> AtomicLesson:
@@ -111,18 +113,7 @@ class TutoringService:
             require_node(connection, node_id)
             state = load_session(connection, self.user_id, node_id)
             TutoringFSM.submit_prediction_attempt(state, user_response)
-            TutoringFSM.assert_explanation_allowed(state)
-            row = connection.execute(
-                """SELECT core_mental_model, invariants_json, worked_example,
-                          boundary_conditions_json FROM concept_specs WHERE node_id = ?""",
-                (node_id,),
-            ).fetchone()
-            lesson = AtomicLesson(
-                core_mental_model=row["core_mental_model"],
-                invariants=json.loads(row["invariants_json"]),
-                worked_example=row["worked_example"],
-                boundary_condition=json.loads(row["boundary_conditions_json"])[0],
-            )
+            lesson = self._unlocked_lesson(connection, state)
             connection.execute(
                 """INSERT INTO verification_attempts
                        (id, user_id, node_id, primitive_type, probe_prompt, user_response,
@@ -136,14 +127,48 @@ class TutoringService:
             save_session(connection, self.user_id, state, now)
             return lesson
 
+    @staticmethod
+    def _unlocked_lesson(connection: sqlite3.Connection, state: NodeSessionState) -> AtomicLesson:
+        TutoringFSM.assert_explanation_allowed(state)
+        row = connection.execute(
+            """SELECT core_mental_model, invariants_json, worked_example,
+                      boundary_conditions_json FROM concept_specs WHERE node_id = ?""",
+            (state.node_id,),
+        ).fetchone()
+        return AtomicLesson(
+            core_mental_model=row["core_mental_model"],
+            invariants=json.loads(row["invariants_json"]),
+            worked_example=row["worked_example"],
+            boundary_condition=json.loads(row["boundary_conditions_json"])[0],
+        )
+
     def request_hint(self, node_id: str) -> Hint:
         with self.repository.transaction() as connection:
-            require_node(connection, node_id)
+            node = require_node(connection, node_id)
             state = load_session(connection, self.user_id, node_id)
             self._begin_verification(state)
             _, level, assisted = TutoringFSM.request_hint(state)
             save_session(connection, self.user_id, state, self._now())
-            return Hint(level=level, guidance=HINTS[level - 1], assisted=assisted)
+            misconception = connection.execute(
+                """SELECT misconception_summary FROM misconception_logs WHERE user_id=? AND node_id=?
+                   AND status='active' ORDER BY detected_at DESC, rowid DESC LIMIT 1""",
+                (self.user_id, node_id),
+            ).fetchone()
+            focus = f"For {node['title']}:"
+            if misconception is not None:
+                focus += f" Test this prior misconception: {misconception['misconception_summary']}"
+            elif level >= 2:
+                rubric = connection.execute(
+                    """SELECT invariants_json, boundary_conditions_json FROM concept_specs
+                       WHERE node_id=?""", (node_id,),
+                ).fetchone()
+                if assisted:
+                    focus += f" Check this invariant: {json.loads(rubric['invariants_json'])[0]}"
+                else:
+                    focus += (
+                        f" Consider this boundary: {json.loads(rubric['boundary_conditions_json'])[0]}"
+                    )
+            return Hint(level=level, guidance=f"{focus} {HINTS[level - 1]}", assisted=assisted)
 
     @staticmethod
     def _begin_verification(state: NodeSessionState) -> None:
@@ -240,7 +265,7 @@ class TutoringService:
                      for summary in grade.resolved_misconceptions],
                 )
             resumed = None
-            if grade.passed and not assisted and state.suspended_parent_node_id:
+            if reason == "prerequisite_repaired" and state.suspended_parent_node_id:
                 resumed = state.suspended_parent_node_id
                 parent = load_session(connection, self.user_id, resumed)
                 parent.fsm_stage = FSMStage.REMEDIATE

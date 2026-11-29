@@ -59,8 +59,8 @@ class SourceCitation(BaseModel):
     claim_supported: str = Field(..., min_length=5)
 
 
-class ConceptSpec(BaseModel):
-    """Depth-audited specification for a single atomic concept node."""
+class StudySpec(BaseModel):
+    """Learner-facing fields of a depth-audited concept."""
 
     node_slug: str = Field(..., pattern=r"^[a-z0-9-]+$")
     title: str = Field(..., min_length=3)
@@ -87,12 +87,17 @@ class ConceptSpec(BaseModel):
         description="Failure modes, edge cases, or assumptions whose violation breaks the model.",
     )
     worked_example: str = Field(..., min_length=40)
+    source_citations: list[SourceCitation] = Field(..., min_length=1)
+
+
+class ConceptSpec(StudySpec):
+    """Full specification including private exam probes."""
+
     oral_exam_questions: list[str] = Field(
         ...,
         min_length=2,
         description="Adversarial probes an expert would ask to expose shallow understanding.",
     )
-    source_citations: list[SourceCitation] = Field(..., min_length=1)
 
 
 class CoverageLedgerEntry(BaseModel):
@@ -156,19 +161,20 @@ class FSRSMemorySnapshot(BaseModel):
     retrievability: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
+class AtomicLesson(BaseModel):
+    core_mental_model: str
+    invariants: list[str]
+    worked_example: str
+    boundary_condition: str
+
+
 class SessionView(BaseModel):
     node_id: str
     stage: FSMStage
     mastery_status: MasteryStatus
     prediction_prompt: str | None = None
     repair_node_id: str | None = None
-
-
-class AtomicLesson(BaseModel):
-    core_mental_model: str
-    invariants: list[str]
-    worked_example: str
-    boundary_condition: str
+    lesson: AtomicLesson | None = None
 
 
 class Hint(BaseModel):

@@ -6,7 +6,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from contracts.fsm import PedagogicalGateError
-from contracts.schemas import ConceptSpec, CoverageItem, GoalNode, GoalSummary, ReviewItem
+from contracts.schemas import CoverageItem, GoalNode, GoalSummary, ReviewItem, StudySpec
 from mastery_engine.application import MasteryEngine
 from mastery_engine.providers import ProviderError
 
@@ -47,7 +47,7 @@ def create_app(engine: MasteryEngine) -> FastAPI:
         return engine.compiler.promote(goal_id, item_id)
 
     @app.get("/nodes/{node_id}/spec")
-    def concept_spec(node_id: str) -> ConceptSpec:
+    def concept_spec(node_id: str) -> StudySpec:
         return engine.unlocked_spec(node_id)
 
     @app.get("/reviews")

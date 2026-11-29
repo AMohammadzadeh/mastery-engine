@@ -86,5 +86,5 @@ Following the local-first isolation pattern validated by LearnHarness:
 ## 4. Storage & Tech Stack
 
 - **Core Runtime:** Python 3.12+, FastAPI, Pydantic v2, `fsrs` (FSRS-6), `fastmcp` (v4+).
-- **Database:** SQLite in WAL mode (`aiosqlite`) for zero-friction local-first setup; schema uses standard ANSI SQL types so migrating to PostgreSQL later is trivial.
+- **Database:** SQLite in WAL mode (Python `sqlite3`) for zero-friction local-first setup; schema uses standard ANSI SQL types so migrating to PostgreSQL later is trivial.
 - **Companion UI (Milestone 3):** Next.js + React Flow displaying the interactive prerequisite graph color-coded by mastery/decay state, inspectable Coverage Ledger, and daily interleaved FSRS review queue.

@@ -66,14 +66,24 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r pyproject.toml --extra dev
 ```
 
-Sign in to Claude Code or Gemini CLI using its subscription sign-in flow before
-starting the server. Select the corresponding provider explicitly. The API
-adapter is a separate opt-in and reads `MASTERY_API_ENDPOINT`,
+Sign in to Claude Code or Gemini CLI using its subscription sign-in flow
+before starting the server. Verify that the installed CLI can use that account
+non-interactively with `--provider claude --check-provider` or
+`--provider gemini --check-provider`. Gemini CLI availability depends on the
+account's access. The adapter invokes `gemini` and does not invoke Antigravity
+CLI. The separate API adapter is opt-in and reads `MASTERY_API_ENDPOINT`,
 `MASTERY_API_MODEL`, and `MASTERY_API_KEY`.
 
 ```bash
-.venv/bin/python -m mastery_engine.server --provider claude --db mastery.db
+.venv/bin/python -m mastery_engine.server --provider claude --db mastery.db --allow-compilation
 ```
+
+`--allow-compilation` records local consent for multi-call goal creation and
+coverage promotion for the selected provider in this database. Omit the flag to
+reuse the stored decision, or use `--disallow-compilation` to revoke it. Goal
+creation audits up to three concepts at once. After a failed audit, repeat the
+same goal request with the same sources to reuse completed work. If your MCP
+client lets you set a request timeout, allow several minutes for larger graphs.
 
 For MCP clients that launch local stdio servers, configure the Python executable
 with its absolute path and pass `-m mastery_engine.server --provider claude --db
@@ -88,13 +98,19 @@ server does not include hosted authentication.
 Pass `--source-root /absolute/path/to/sources` to enable local source files and
 give `create_learning_goal` paths relative to that directory. Use a directory
 containing only material you intend to send to the selected provider. PDF
-extraction uses `pdftotext`. Public HTTPS sources can be passed directly.
+extraction uses `pdftotext`. Select pages in local or HTTPS PDF sources with a
+fragment such as `textbook.pdf#pages=220-260`. Each explicit range can cover up
+to 60 pages, and at most 18,000 extracted characters per source enter the
+compilation prompt. Public HTTPS sources can be passed directly.
 If you omit sources, the compiler asks the provider to identify canonical HTTPS
 sources and reads them before compiling.
 
-Use `inspect_coverage_ledger` to find a node ID after creating a goal.
-Start a node, submit a prediction, then submit a learner response to a verification
-probe. The server sends grading to a separate provider call. Use the due-review
+Use `list_goals` to find a saved goal in a fresh chat and `get_goal_graph`
+to see node IDs, status, and prerequisites. Use `inspect_coverage_ledger` to see
+which topics were included or deferred. Start a node, submit a prediction,
+then submit a learner response to a verification
+probe. During the teaching stage, starting the node again restores the unlocked
+lesson. The server sends grading to a separate provider call. Use the due-review
 queue to return to provisional nodes for later transfer probes.
 
 The companion REST API can run against the same SQLite database. Use a separate

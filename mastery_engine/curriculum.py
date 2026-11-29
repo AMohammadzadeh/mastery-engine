@@ -1,12 +1,16 @@
 """Source-grounded compilation and independent depth auditing."""
 
+import hashlib
 import json
 import sqlite3
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from uuid import uuid4
+
+from pydantic import BaseModel
 
 from contracts.schemas import (
     AuditedSpec,
@@ -19,8 +23,15 @@ from contracts.schemas import (
     GoalSummary,
     GroundingPlan,
 )
-from mastery_engine.providers import Provider, ProviderError, request_json
-from mastery_engine.repository import Repository
+from mastery_engine.providers import (
+    APIAdapter,
+    ClaudeCLIDelegationAdapter,
+    GeminiCLIDelegationAdapter,
+    ProviderAdapter,
+    ProviderError,
+    request_json,
+)
+from mastery_engine.repository import Repository, utc_datetime
 from mastery_engine.sources import Source, ingest_sources
 
 COMPILE = """Compile a bounded curriculum of 6–15 atomic concepts with prerequisite slugs.
@@ -36,7 +47,7 @@ exactly. Set passed only if the resulting spec is grounded and defensible."""
 
 
 class DepthAuditorService:
-    def __init__(self, provider: Provider) -> None:
+    def __init__(self, provider: ProviderAdapter) -> None:
         self.provider = provider
 
     def audit(self, spec: ConceptSpec, sources: list[Source]) -> AuditedSpec:
@@ -44,6 +55,18 @@ class DepthAuditorService:
             self.provider, AuditedSpec, AUDIT,
             {"spec": spec.model_dump(mode="json"), "sources": source_payload(sources)},
         )
+        if not result.passed:
+            revised = request_json(
+                self.provider, ConceptSpec,
+                "Revise this concept once using the independent audit notes. "
+                "Preserve its slug, title and target depth and ground the revision in the sources.",
+                {"spec": result.spec.model_dump(mode="json"), "audit_notes": result.audit_notes,
+                 "sources": source_payload(sources)},
+            )
+            result = request_json(
+                self.provider, AuditedSpec, AUDIT,
+                {"spec": revised.model_dump(mode="json"), "sources": source_payload(sources)},
+            )
         updated = result.spec
         if not result.passed or (updated.node_slug, updated.title, updated.target_depth) != (
             spec.node_slug, spec.title, spec.target_depth,
@@ -65,7 +88,7 @@ class GoalCompilerService:
     def __init__(
         self,
         repository: Repository,
-        provider: Provider,
+        provider: ProviderAdapter,
         clock: Callable[[], datetime],
         source_root: Path | None = None,
         user_id: str = "local_user",
@@ -77,7 +100,77 @@ class GoalCompilerService:
         self.source_root = source_root
         self.user_id = user_id
 
+    def _provider_identity(self) -> tuple[str, str]:
+        if isinstance(self.provider, APIAdapter):
+            endpoint_model = [self.provider.endpoint, self.provider.model]
+            return "api:" + hashlib.sha256(json.dumps(endpoint_model).encode()).hexdigest(), "api_key"
+        if isinstance(self.provider, ClaudeCLIDelegationAdapter):
+            return "claude_cli", "cli_delegation"
+        if isinstance(self.provider, GeminiCLIDelegationAdapter):
+            return "gemini_cli", "cli_delegation"
+        return type(self.provider).__name__, "mcp_host"
+
+    def set_compilation_consent(self, allowed: bool) -> None:
+        provider_id, mode = self._provider_identity()
+        now = utc_datetime(self.clock()).isoformat()
+        with self.repository.transaction() as connection:
+            connection.execute(
+                """INSERT INTO provider_consent
+                       (provider_id, auth_mode, allow_background_workers, updated_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(provider_id) DO UPDATE SET auth_mode=excluded.auth_mode,
+                       allow_background_workers=excluded.allow_background_workers,
+                       updated_at=excluded.updated_at""",
+                (provider_id, mode, allowed, now),
+            )
+
+    def _require_compilation_consent(self) -> None:
+        provider_id, mode = self._provider_identity()
+        with self.repository.transaction(write=False) as connection:
+            consent = connection.execute(
+                """SELECT 1 FROM provider_consent WHERE provider_id=? AND auth_mode=?
+                   AND allow_background_workers=1 AND never_fallback_to_paid_api=1""",
+                (provider_id, mode),
+            ).fetchone()
+        if consent is None:
+            raise ProviderError(
+                "Multi-call compilation requires local consent. Start with --allow-compilation."
+            )
+
+    def _checkpoint[T: BaseModel](
+        self, schema: type[T], key: object, run: Callable[[], T],
+    ) -> T:
+        provider_id, _ = self._provider_identity()
+        data = json.dumps([schema.__name__, provider_id, key], sort_keys=True)
+        digest = hashlib.sha256(data.encode()).hexdigest()
+        with self.repository.transaction(write=False) as connection:
+            saved = connection.execute(
+                "SELECT output_json FROM compilation_checkpoints WHERE digest=?", (digest,),
+            ).fetchone()
+        if saved is not None:
+            return schema.model_validate_json(saved["output_json"])
+        result = run()
+        with self.repository.transaction() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO compilation_checkpoints VALUES (?, ?)",
+                (digest, result.model_dump_json()),
+            )
+        return result
+
+    def _checkpoint_audit(self, spec: ConceptSpec, sources: list[Source]) -> AuditedSpec:
+        return self._checkpoint(
+            AuditedSpec, [AUDIT, spec.model_dump(mode="json"), source_payload(sources)],
+            lambda: self.auditor.audit(spec, sources),
+        )
+
+    def _generate_draft(self, payload: object) -> CurriculumDraft:
+        draft = request_json(self.provider, CurriculumDraft, COMPILE, payload)
+        validate_draft(draft)
+        return draft
+
     def create(self, goal: GoalRequest, locations: list[str]) -> GoalSummary:
+        now = utc_datetime(self.clock()).isoformat()
+        self._require_compilation_consent()
         if not locations:
             plan = request_json(
                 self.provider, GroundingPlan,
@@ -91,35 +184,19 @@ class GoalCompilerService:
             if len(set(locations)) < 2:
                 raise ProviderError("Canonical grounding requires two distinct sources.")
         sources = ingest_sources(locations, self.source_root)
-        draft = request_json(
-            self.provider, CurriculumDraft, COMPILE,
-            {"goal": goal.model_dump(), "sources": source_payload(sources)},
+        payload = {"goal": goal.model_dump(), "sources": source_payload(sources)}
+        draft = self._checkpoint(
+            CurriculumDraft, [COMPILE, payload],
+            lambda: self._generate_draft(payload),
         )
-        nodes = {node.spec.node_slug: node for node in draft.nodes}
-        graph = {slug: node.prerequisites for slug, node in nodes.items()}
-        if len(nodes) != len(draft.nodes) or any(set(deps) - nodes.keys() for deps in graph.values()):
-            raise ProviderError("The curriculum contains duplicate nodes or unknown prerequisites.")
-        try:
-            ordered = list(TopologicalSorter(graph).static_order())
-        except CycleError as exc:
-            raise ProviderError("The curriculum contains a prerequisite cycle.") from exc
-        in_scope = [item for item in draft.coverage if item.bucket == CoverageBucket.IN_SCOPE]
-        if {item.linked_node_slug for item in in_scope} != nodes.keys() or len(in_scope) != len(nodes):
-            raise ProviderError("Coverage must link one in-scope entry to each concept.")
-        deferred = [item for item in draft.coverage if item.bucket == CoverageBucket.INTENTIONALLY_DEFERRED]
-        if (
-            len({item.topic_title.strip().casefold() for item in deferred}) < 3
-            or any(len(item.rationale.strip()) < 15 for item in deferred)
-            or not any(item.bucket == CoverageBucket.UNTESTED_EDGE_CASE for item in draft.coverage)
-            or any(item.linked_node_slug and item.linked_node_slug not in nodes
-                   for item in draft.coverage)
-        ):
-            raise ProviderError("Coverage requires explicit deferrals and untested edge cases.")
-
-        audits = {slug: self.auditor.audit(nodes[slug].spec, sources) for slug in ordered}
+        nodes, graph, ordered = validate_draft(draft)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            audits = dict(zip(
+                ordered, pool.map(lambda slug: self._checkpoint_audit(nodes[slug].spec, sources), ordered),
+                strict=True,
+            ))
         goal_id = uuid4().hex
         identifiers = {slug: uuid4().hex for slug in ordered}
-        now = self.clock().isoformat()
         with self.repository.transaction() as connection:
             connection.execute(
                 """INSERT INTO goals (id,title,description,domain,target_outcome,status,
@@ -206,6 +283,8 @@ class GoalCompilerService:
             ]
 
     def promote(self, goal_id: str, item_id: str) -> list[CoverageItem]:
+        now = utc_datetime(self.clock()).isoformat()
+        self._require_compilation_consent()
         with self.repository.transaction(write=False) as connection:
             topic = connection.execute(
                 """SELECT l.topic_title,l.rationale,g.target_outcome FROM coverage_ledger l
@@ -230,8 +309,8 @@ class GoalCompilerService:
         )
         if node.spec.node_slug in existing or set(node.prerequisites) - existing.keys():
             raise ProviderError("Promotion returned an invalid node or prerequisites.")
-        audit = self.auditor.audit(node.spec, sources)
-        now, node_id = self.clock().isoformat(), uuid4().hex
+        audit = self._checkpoint_audit(node.spec, sources)
+        node_id = uuid4().hex
         with self.repository.transaction() as connection:
             count, index = connection.execute(
                 "SELECT COUNT(*), COALESCE(MAX(order_index), -1) + 1 FROM concept_nodes WHERE goal_id=?",
@@ -257,3 +336,30 @@ class GoalCompilerService:
 
 def source_payload(sources: list[Source]) -> list[dict[str, object]]:
     return [source.model_dump() for source in sources]
+
+
+def validate_draft(
+    draft: CurriculumDraft,
+) -> tuple[dict[str, CurriculumNode], dict[str, list[str]], list[str]]:
+    nodes = {node.spec.node_slug: node for node in draft.nodes}
+    graph = {slug: node.prerequisites for slug, node in nodes.items()}
+    if len(nodes) != len(draft.nodes) or any(set(deps) - nodes.keys() for deps in graph.values()):
+        raise ProviderError("The curriculum contains duplicate nodes or unknown prerequisites.")
+    try:
+        ordered = list(TopologicalSorter(graph).static_order())
+    except CycleError as exc:
+        raise ProviderError("The curriculum contains a prerequisite cycle.") from exc
+    in_scope = [item for item in draft.coverage if item.bucket == CoverageBucket.IN_SCOPE]
+    if {item.linked_node_slug for item in in_scope} != nodes.keys() or len(in_scope) != len(nodes):
+        raise ProviderError("Coverage must link one in-scope entry to each concept.")
+    deferred = [item for item in draft.coverage if item.bucket == CoverageBucket.INTENTIONALLY_DEFERRED]
+    if (
+        len({item.topic_title.strip().casefold() for item in deferred}) < 3
+        or any(len(item.rationale.strip()) < 15 for item in deferred)
+        or not any(item.bucket == CoverageBucket.UNTESTED_EDGE_CASE for item in draft.coverage)
+        or any(item.linked_node_slug and item.linked_node_slug not in nodes
+               for item in draft.coverage)
+    ):
+        raise ProviderError("Coverage requires explicit deferrals and untested edge cases.")
+
+    return nodes, graph, ordered

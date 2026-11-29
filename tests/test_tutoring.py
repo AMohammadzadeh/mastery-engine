@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from fsrs import Card
+from fsrs import Card, State
 
 from contracts.fsm import PedagogicalGateError
 from contracts.schemas import FSMStage, MasteryStatus, RubricGraderOutput, VerificationPrimitive
@@ -64,7 +64,11 @@ def test_prediction_and_hint_gates_persist(repository: Repository) -> None:
     assert tutor.submit_prediction_attempt("base", PREDICTION).core_mental_model == "Teaching content"
     for level in range(1, 4):
         tutor = TutoringService(repository, clock=lambda: START)
-        assert tutor.request_hint("base").level == level
+        hint = tutor.request_hint("base")
+        assert hint.level == level
+        assert "For base:" in hint.guidance
+        if level == 2:
+            assert "Consider this boundary: Boundary" in hint.guidance
     with pytest.raises(PedagogicalGateError, match="Maximum hint level"):
         tutor.request_hint("base")
     attempt = tutor.record_graded_attempt(
@@ -134,12 +138,22 @@ def test_prerequisite_repair_resumes_parent(repository: Repository) -> None:
     assert tutor.start_node_session("advanced").repair_node_id == "base"
     assert tutor.start_node_session("advanced").stage == FSMStage.PREREQ_DROPDOWN
     tutor.submit_prediction_attempt("base", PREDICTION)
-    now += timedelta(hours=73)
     repaired = tutor.record_graded_attempt(
-        "base", VerificationPrimitive.TRANSFER_CHALLENGE, "New context", "Answer", PASS,
+        "base", VerificationPrimitive.FEYNMAN_PROBE, "Repair probe", "Answer", PASS,
     )
+    assert repaired.reason == "prerequisite_repaired"
+    assert repaired.mastery_status == MasteryStatus.PROVISIONAL
     assert repaired.resumed_node_id == "advanced"
     assert tutor.start_node_session("advanced").stage == FSMStage.REMEDIATE
+    with repository.transaction(write=False) as connection:
+        timestamp = connection.execute(
+            "SELECT provisional_passed_at FROM learner_node_state WHERE node_id='base'",
+        ).fetchone()[0]
+        assert timestamp == START.isoformat()
+    now += timedelta(hours=73)
+    tutor.record_graded_attempt(
+        "base", VerificationPrimitive.TRANSFER_CHALLENGE, "New context", "Answer", PASS,
+    )
     queue = tutor.get_due_interleaved_reviews(goal_id="goal")
     assert [(item.node_id, item.adjacent) for item in queue] == [
         ("advanced", False), ("base", True),
@@ -184,3 +198,30 @@ def test_invalid_prerequisite_rolls_back_grade_and_review(repository: Repository
     with repository.transaction(write=False) as connection:
         assert connection.execute("SELECT COUNT(*) FROM verification_attempts").fetchone()[0] == 1
         assert connection.execute("SELECT review_count FROM learner_node_state").fetchone()[0] == 0
+
+
+def test_lapses_require_graduated_fsrs_card(repository: Repository) -> None:
+    tutor = TutoringService(repository, clock=lambda: START)
+    tutor.start_node_session("base")
+    tutor.submit_prediction_attempt("base", PREDICTION)
+    for prompt in ("Initial review", "Learning retry"):
+        tutor.record_graded_attempt(
+            "base", VerificationPrimitive.FEYNMAN_PROBE, prompt, "Answer", PASS,
+            answer_revealed=True,
+        )
+    with repository.transaction(write=False) as connection:
+        row = connection.execute("SELECT * FROM learner_node_state").fetchone()
+        assert Card.from_json(row["fsrs_card_json"]).state == State.Learning
+        assert row["lapse_count"] == 0
+    tutor.record_graded_attempt(
+        "base", VerificationPrimitive.FEYNMAN_PROBE, "Graduating review", "Answer", PASS,
+    )
+    with repository.transaction(write=False) as connection:
+        row = connection.execute("SELECT * FROM learner_node_state").fetchone()
+        assert Card.from_json(row["fsrs_card_json"]).state == State.Review
+    tutor.record_graded_attempt(
+        "base", VerificationPrimitive.TRANSFER_CHALLENGE, "Failed review", "Answer", PASS,
+        answer_revealed=True,
+    )
+    with repository.transaction(write=False) as connection:
+        assert connection.execute("SELECT lapse_count FROM learner_node_state").fetchone()[0] == 1

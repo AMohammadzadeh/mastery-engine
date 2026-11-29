@@ -1,4 +1,4 @@
-"""Local FastMCP entry point for the seven mastery tools."""
+"""Local FastMCP entry point for the mastery tools."""
 
 import argparse
 import os
@@ -8,15 +8,25 @@ from typing import Annotated
 
 import uvicorn
 from fastmcp import FastMCP
-from pydantic import Field
+from pydantic import BaseModel, Field
 
-from contracts.schemas import AtomicLesson, CoverageItem, GoalRequest, GoalSummary, Hint, ReviewItem
+from contracts.schemas import (
+    AtomicLesson,
+    CoverageItem,
+    GoalNode,
+    GoalRequest,
+    GoalSummary,
+    Hint,
+    ReviewItem,
+)
 from mastery_engine.application import GradedAttempt, MasteryEngine, ProbeType
 from mastery_engine.providers import (
     APIAdapter,
     ClaudeCLIDelegationAdapter,
     GeminiCLIDelegationAdapter,
-    Provider,
+    ProviderAdapter,
+    ProviderError,
+    request_json,
 )
 from mastery_engine.repository import Repository
 from mastery_engine.rest import create_app
@@ -25,6 +35,16 @@ from mastery_engine.tutoring import SessionView
 
 def create_server(engine: MasteryEngine) -> FastMCP:
     server = FastMCP("mastery-engine")
+
+    @server.tool
+    def list_goals() -> list[GoalSummary]:
+        """Find learning goals and their IDs across chats."""
+        return engine.goals()
+
+    @server.tool
+    def get_goal_graph(goal_id: str) -> list[GoalNode]:
+        """List concepts, learner status, and prerequisite IDs in prerequisite order."""
+        return engine.graph(goal_id)
 
     @server.tool
     def create_learning_goal(
@@ -85,6 +105,10 @@ def create_server(engine: MasteryEngine) -> FastMCP:
     return server
 
 
+class ProviderCheck(BaseModel):
+    status: Annotated[str, Field(pattern="^ok$")]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=Path("mastery.db"))
@@ -92,8 +116,14 @@ def main() -> None:
     parser.add_argument("--provider", choices=("claude", "gemini", "api"), required=True)
     parser.add_argument("--transport", choices=("stdio", "http", "rest"), default="stdio")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--check-provider", action="store_true",
+                        help="Make a small non-interactive provider request and exit.")
+    consent = parser.add_mutually_exclusive_group()
+    consent.add_argument("--allow-compilation", dest="compilation", action="store_true")
+    consent.add_argument("--disallow-compilation", dest="compilation", action="store_false")
+    parser.set_defaults(compilation=None)
     args = parser.parse_args()
-    provider: Provider
+    provider: ProviderAdapter
     if args.provider == "claude":
         provider = ClaudeCLIDelegationAdapter()
     elif args.provider == "gemini":
@@ -105,9 +135,18 @@ def main() -> None:
         if not endpoint or not model or not key:
             parser.error("API mode requires MASTERY_API_ENDPOINT, MASTERY_API_MODEL and MASTERY_API_KEY.")
         provider = APIAdapter(endpoint, model, key)
+    if args.check_provider:
+        try:
+            request_json(provider, ProviderCheck, 'Return {"status":"ok"}.', {})
+        except ProviderError as exc:
+            parser.exit(1, f"{exc}\n")
+        print("Non-interactive provider check passed.")
+        return
     repo = Repository(args.db)
     repo.initialize()
     engine = MasteryEngine(repo, provider, lambda: datetime.now(UTC), args.source_root)
+    if args.compilation is not None:
+        engine.compiler.set_compilation_consent(args.compilation)
     if args.transport == "rest":
         uvicorn.run(create_app(engine), host="127.0.0.1", port=args.port)
         return

@@ -8,18 +8,24 @@ from typing import Literal
 
 from contracts.fsm import PedagogicalGateError, TutoringFSM
 from contracts.schemas import (
-    ConceptSpec,
     FSMStage,
     GoalNode,
     GoalSummary,
     GradedAttempt,
     MasteryStatus,
+    StudySpec,
     VerificationPrimitive,
 )
 from mastery_engine.curriculum import GoalCompilerService
 from mastery_engine.grading import RubricGraderService
-from mastery_engine.providers import Provider
-from mastery_engine.repository import Repository, load_session, require_node, session_revision
+from mastery_engine.providers import ProviderAdapter
+from mastery_engine.repository import (
+    Repository,
+    load_session,
+    require_node,
+    session_revision,
+    utc_datetime,
+)
 from mastery_engine.scheduling import is_decaying
 from mastery_engine.tutoring import TutoringService
 
@@ -30,7 +36,7 @@ class MasteryEngine:
     def __init__(
         self,
         repository: Repository,
-        provider: Provider,
+        provider: ProviderAdapter,
         clock: Callable[[], datetime],
         source_root: Path | None = None,
     ) -> None:
@@ -98,21 +104,25 @@ class MasteryEngine:
             grader_model=type(self.grader.provider).__name__,
         )
 
-    def unlocked_spec(self, node_id: str) -> ConceptSpec:
+    def unlocked_spec(self, node_id: str) -> StudySpec:
         with self.repository.transaction(write=False) as connection:
             node = require_node(connection, node_id)
             state = load_session(connection, self.tutor.user_id, node_id)
             TutoringFSM.assert_explanation_allowed(state)
             if state.fsm_stage != FSMStage.TEACH_ATOMIC:
                 raise PedagogicalGateError("The full specification is locked in this stage.")
-            spec = connection.execute("SELECT * FROM concept_specs WHERE node_id=?", (node_id,)).fetchone()
-            return ConceptSpec(
+            spec = connection.execute(
+                """SELECT core_mental_model, worked_example, invariants_json, tutorial_lies_json,
+                          boundary_conditions_json, source_citations_json
+                   FROM concept_specs WHERE node_id=?""",
+                (node_id,),
+            ).fetchone()
+            return StudySpec(
                 node_slug=node["slug"], title=node["title"], target_depth=node["target_depth"],
                 core_mental_model=spec["core_mental_model"], worked_example=spec["worked_example"],
                 invariants=json.loads(spec["invariants_json"]),
                 tutorial_lies=json.loads(spec["tutorial_lies_json"]),
                 boundary_conditions=json.loads(spec["boundary_conditions_json"]),
-                oral_exam_questions=json.loads(spec["oral_exam_questions_json"]),
                 source_citations=json.loads(spec["source_citations_json"]),
             )
 
@@ -143,7 +153,7 @@ class MasteryEngine:
                      ON s.node_id=n.id AND s.user_id=? WHERE n.goal_id=? ORDER BY n.order_index,n.id""",
                 (self.tutor.user_id, goal_id),
             )
-            now = self.clock()
+            now = utc_datetime(self.clock())
             graph: list[GoalNode] = []
             statuses: dict[str, MasteryStatus] = {}
             for row in rows:

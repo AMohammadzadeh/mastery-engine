@@ -3,7 +3,7 @@
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from contracts.fsm import NodeSessionState, PedagogicalGateError
@@ -90,3 +90,9 @@ def session_revision(connection: sqlite3.Connection, user_id: str, node_id: str)
         (user_id, node_id),
     ).fetchone()
     return tuple(row) if row is not None else ()
+
+
+def utc_datetime(now: datetime) -> datetime:
+    if now.utcoffset() is None:
+        raise ValueError("The clock must return a timezone-aware datetime.")
+    return now.astimezone(UTC)

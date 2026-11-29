@@ -174,3 +174,9 @@ CREATE INDEX IF NOT EXISTS idx_learner_state_due ON learner_node_state(user_id, 
 CREATE INDEX IF NOT EXISTS idx_learner_state_status ON learner_node_state(user_id, mastery_status);
 CREATE INDEX IF NOT EXISTS idx_misconceptions_active ON misconception_logs(user_id, node_id, status);
 CREATE INDEX IF NOT EXISTS idx_attempts_node ON verification_attempts(user_id, node_id, created_at);
+
+-- Successful compilation steps are reusable after a later audit fails.
+CREATE TABLE IF NOT EXISTS compilation_checkpoints (
+    digest TEXT PRIMARY KEY,
+    output_json TEXT NOT NULL
+);
