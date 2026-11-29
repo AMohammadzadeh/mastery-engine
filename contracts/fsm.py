@@ -6,8 +6,9 @@ can bypass productive struggle, hint tracking, or delayed unassisted mastery ver
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Final
 
 from contracts.schemas import (
@@ -64,7 +65,17 @@ class TutoringFSM:
                 "characters of genuine reasoning before unlocking the explanation."
             )
 
-        state.mastery_status = MasteryStatus.IN_PROGRESS
+        normalized = " ".join(re.findall(r"[\w']+", cleaned.casefold()))
+        bypass_request = (
+            r"(?:skip (?:the )?(?:quiz|question|prediction|attempt)"
+            r"|(?:tell|give|show) me (?:the )?(?:(?:full|complete) )?(?:answer|solution|explanation)"
+            r"|mark (?:this|it) (?:as )?done|idk|i don't know)"
+        )
+        if re.fullmatch(rf"(?:(?:please |and |just )*{bypass_request} *)+", normalized):
+            raise PedagogicalGateError("Submit a prediction with your reasoning before continuing.")
+
+        if state.mastery_status == MasteryStatus.AVAILABLE:
+            state.mastery_status = MasteryStatus.IN_PROGRESS
         state.attempt_count_current_stage += 1
         state.explanation_unlocked = True
         state.fsm_stage = FSMStage.TEACH_ATOMIC
@@ -119,13 +130,12 @@ class TutoringFSM:
         primitive: VerificationPrimitive,
         *,
         answer_revealed: bool = False,
-        now: datetime | None = None,
+        now: datetime,
     ) -> tuple[NodeSessionState, str]:
         """Gate 3 & 4: Prerequisite Drop-Down + Two-Stage Provisional -> Mastered Lock.
 
         Returns (updated_state, transition_reason).
         """
-        now = now or datetime.now(timezone.utc)
         assisted = answer_revealed or (state.hint_level_current_probe >= MAX_HINT_LEVEL)
 
         # Record any newly detected misconceptions
@@ -184,7 +194,7 @@ class TutoringFSM:
 
 if __name__ == "__main__":
     # Self-test verifying all hard pedagogical gates run cleanly
-    t0 = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
     s = NodeSessionState(node_id="mvcc-snapshot-isolation")
 
     # 1. Explanation must fail before prediction attempt

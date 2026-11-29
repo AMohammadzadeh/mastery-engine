@@ -10,7 +10,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class TargetDepth(str, Enum):
@@ -124,6 +124,8 @@ class DepthAuditReport(BaseModel):
 class RubricGraderOutput(BaseModel):
     """Strict output contract for the isolated, non-conversational Rubric Grader."""
 
+    model_config = ConfigDict(strict=True, extra="forbid")
+
     passed: bool
     fsrs_rating: Literal[1, 2, 3, 4] = Field(
         ...,
@@ -143,6 +145,7 @@ class RubricGraderOutput(BaseModel):
         description="Objective, non-sycophantic justification referencing specific invariants.",
     )
     next_remediation_focus: str | None = None
+    resolved_misconceptions: list[str] = Field(default_factory=list)
 
 
 class FSRSMemorySnapshot(BaseModel):
@@ -151,3 +154,85 @@ class FSRSMemorySnapshot(BaseModel):
     due_at: datetime | None = None
     last_review_at: datetime | None = None
     retrievability: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class SessionView(BaseModel):
+    node_id: str
+    stage: FSMStage
+    mastery_status: MasteryStatus
+    prediction_prompt: str | None = None
+    repair_node_id: str | None = None
+
+
+class AtomicLesson(BaseModel):
+    core_mental_model: str
+    invariants: list[str]
+    worked_example: str
+    boundary_condition: str
+
+
+class Hint(BaseModel):
+    level: int
+    guidance: str
+    assisted: bool
+
+
+class GradedAttempt(BaseModel):
+    attempt_id: str
+    mastery_status: MasteryStatus
+    reason: str
+    assisted: bool
+    resumed_node_id: str | None = None
+
+
+class ReviewItem(BaseModel):
+    node_id: str
+    title: str
+    due_at: datetime | None
+    adjacent: bool
+    active_misconceptions: list[str]
+
+
+class GoalRequest(BaseModel):
+    title: str = Field(min_length=3, max_length=200)
+    target_outcome: str = Field(min_length=5, max_length=2000)
+    domain: str = Field(min_length=2, max_length=100)
+
+
+class CurriculumNode(BaseModel):
+    spec: ConceptSpec
+    prerequisites: list[str] = Field(default_factory=list)
+
+
+class CurriculumDraft(BaseModel):
+    nodes: list[CurriculumNode] = Field(min_length=6, max_length=15)
+    coverage: list[CoverageLedgerEntry] = Field(min_length=5, max_length=80)
+
+
+class AuditedSpec(BaseModel):
+    passed: bool
+    spec: ConceptSpec
+    audit_notes: str = Field(min_length=20)
+
+
+class GroundingPlan(BaseModel):
+    urls: list[str] = Field(min_length=2, max_length=4)
+
+
+class CoverageItem(CoverageLedgerEntry):
+    id: str
+    node_id: str | None = None
+    source_citations: list[SourceCitation] = Field(default_factory=list)
+
+
+class GoalSummary(GoalRequest):
+    id: str
+
+
+class GoalNode(BaseModel):
+    id: str
+    slug: str
+    title: str
+    target_depth: TargetDepth
+    mastery_status: MasteryStatus
+    prerequisites: list[str]

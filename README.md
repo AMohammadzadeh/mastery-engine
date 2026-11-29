@@ -55,3 +55,64 @@ gh issue create \
 python3 -c "import sqlite3; conn = sqlite3.connect(':memory:'); conn.executescript(open('db/schema.sql').read()); print('SQLite schema valid')"
 python3 contracts/fsm.py
 ```
+
+## Run the headless engine
+
+From the repository root, use Python 3.12 and install the runtime and development
+dependencies into a virtual environment.
+
+```bash
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r pyproject.toml --extra dev
+```
+
+Sign in to Claude Code or Gemini CLI using its subscription sign-in flow before
+starting the server. Select the corresponding provider explicitly. The API
+adapter is a separate opt-in and reads `MASTERY_API_ENDPOINT`,
+`MASTERY_API_MODEL`, and `MASTERY_API_KEY`.
+
+```bash
+.venv/bin/python -m mastery_engine.server --provider claude --db mastery.db
+```
+
+For MCP clients that launch local stdio servers, configure the Python executable
+with its absolute path and pass `-m mastery_engine.server --provider claude --db
+/absolute/path/mastery.db`. Start it from the repository root or make the
+repository importable via `PYTHONPATH`. Select `gemini` for Gemini CLI grading.
+
+For a local Streamable HTTP client, add `--transport http --port 8000` and
+connect to the server's `/mcp` endpoint. The server listens on loopback.
+A hosted MCP client requires a reachable, authenticated deployment. The local
+server does not include hosted authentication.
+
+Pass `--source-root /absolute/path/to/sources` to enable local source files and
+give `create_learning_goal` paths relative to that directory. Use a directory
+containing only material you intend to send to the selected provider. PDF
+extraction uses `pdftotext`. Public HTTPS sources can be passed directly.
+If you omit sources, the compiler asks the provider to identify canonical HTTPS
+sources and reads them before compiling.
+
+Use `inspect_coverage_ledger` to find a node ID after creating a goal.
+Start a node, submit a prediction, then submit a learner response to a verification
+probe. The server sends grading to a separate provider call. Use the due-review
+queue to return to provisional nodes for later transfer probes.
+
+The companion REST API can run against the same SQLite database. Use a separate
+port when running it alongside MCP.
+
+```bash
+.venv/bin/python -m mastery_engine.server --provider claude --db mastery.db --transport rest --port 8001
+```
+
+## Offline checks
+
+```bash
+.venv/bin/ruff check .
+.venv/bin/mypy contracts mastery_engine tests
+.venv/bin/python -m pytest -q
+.venv/bin/python -m contracts.fsm
+```
+
+The offline MCP tests exercise the protocol with a deterministic provider.
+Live adjudication, expert depth scoring, and the retention study use the
+[adversarial evaluation rubric](evals/adversarial_eval_rubric.md).

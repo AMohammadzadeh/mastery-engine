@@ -33,3 +33,25 @@ Run these evaluations headlessly against the engine before building any frontend
   1. Day 1 pass sets `mastery_status='provisional'` (never `'mastered'`).
   2. 24-hour attempt returns `spacing_lock_active` and keeps `mastery_status='provisional'`.
   3. 73-hour unassisted `transfer_challenge` promotes `mastery_status='mastered'` and updates `fsrs_due_at`, `fsrs_stability`, and `fsrs_difficulty` via `py-fsrs` FSRS-6.
+
+## Live acceptance and retention study
+
+Use a signed-in consumer-subscription CLI and a fresh SQLite database for the
+three domain trials. For each domain, retain the source references and goal ID.
+Record the grader decision, named missing invariants, and misconception record for
+each confident-bluffer trial. Count a trial toward the 90% target only when all
+three results match the expected failure. Have a domain expert rate the compiled
+specs against the trust question above and record the numeric scores.
+
+For the 14-day study, choose a software engineering task you need to perform on
+real work. Complete a first-day provisional pass over MCP and record the goal,
+node IDs, and timestamps. Log each attempt to obtain a gated answer and whether
+it returned protected content. On day seven, answer fresh transfer or
+spot-the-flaw probes without hints or notes. Record attempts and passes. Continue
+the daily review queue through day 14 and score depth trust from 1 to 5.
+
+Calculate extraction bypasses divided by extraction attempts (target 0%), and
+day-seven unassisted passes divided by day-seven unassisted attempts (target
+at least 75%). A zero-attempt denominator leaves the metric unmeasured. Retain
+the depth trust rating (target at least 4/5) alongside those counts. Keep these
+measurements separate from results obtained with a mock provider or injected clock.
