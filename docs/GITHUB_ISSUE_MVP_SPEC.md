@@ -1,9 +1,10 @@
 # MVP Build Spec: Domain-Agnostic AI Mastery Engine (v0.1)
 
-The headless engine and companion REST API are implemented. Offline tests cover
+The headless engine, companion REST API, and companion dashboard are implemented.
+Offline tests cover
 the tutoring gates and use a mock provider for the MCP learning cycle across
-three domains. Signed-in provider trials, expert depth review, the companion web
-UI, and the 14-day retention study remain open.
+three domains. Signed-in provider trials, expert depth review, and the 14-day
+retention study remain open.
 
 ## 1. Vision & Problem Statement
 
@@ -123,15 +124,16 @@ Starter specifications already committed in this repo:
 
 ### Milestone 3: Companion Mind Map Web UI (Days 6–9)
 
-Start the Next.js and React Flow UI after Milestones 1 and 2 pass the unit tests
-and adversarial evaluations.
+The dashboard and headless engine can be tested together. Live adversarial
+evaluations remain part of v0.1 acceptance.
 
 - [x] Expose clean FastAPI REST endpoints backing the companion dashboard.
-- [ ] Build minimal Next.js + React Flow UI showing:
+- [x] Build the companion Next.js and React Flow UI with:
   - Interactive prerequisite graph color-coded by status (`locked`, `available`, `in_progress`, `provisional`, `mastered`, `decaying`).
   - Gated Concept Spec drawer with source citations and tutorial-lie callouts during the unlocked teaching stage.
   - Interactive Coverage Ledger view with one-click promotion of `intentionally_deferred` topics into scope.
-  - Daily interleaved FSRS-6 review queue + 60-second MCP setup guide for ChatGPT, Claude, and Gemini.
+  - Daily interleaved FSRS-6 review queue and an MCP setup guide.
+  - Goal creation and a study drawer that uses the same prediction, hint, and grading gates as MCP.
 
 ### Milestone 4: Dogfooding & Real Retention Validation (Days 10–21)
 - [ ] Dogfood on a real work software engineering topic for 14 days using MCP + consumer subscription.

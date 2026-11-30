@@ -24,3 +24,7 @@ dist/
 # OS
 .DS_Store
 Thumbs.db
+
+# Next.js TypeScript output
+*.tsbuildinfo
+next-env.d.ts

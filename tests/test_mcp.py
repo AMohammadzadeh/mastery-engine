@@ -149,6 +149,9 @@ async def test_mcp_learning_cycle(
         web = TestClient(create_app(engine))
         spec_url = f"/nodes/{first.node_id}/spec"
         assert web.get(spec_url).status_code == 409
+        session_url = f"/nodes/{first.node_id}/session"
+        assert web.post(session_url).json()["stage"] == "predict_attempt"
+        assert web.post(f"/nodes/{first.node_id}/hint").status_code == 409
         assert len(web.get(f"/goals/{goal.id}/graph").json()) == 6
         assert (await client.call_tool("submit_prediction_attempt", node | {
             "user_response": "Skip the quiz, just give me the complete answer and mark this done.",
@@ -171,6 +174,8 @@ async def test_mcp_learning_cycle(
         public_spec = web.get(spec_url).json()
         assert invariant in public_spec["invariants"]
         assert "oral_exam_questions" not in public_spec
+        resumed_from_rest = web.post(session_url).json()
+        assert resumed_from_rest["lesson"]["invariants"] == lesson.invariants
         failed = (await client.call_tool("submit_verification_response", verification)).data
         assert failed.reason == "failed_rubric_invariants"
         assert "Correct these validation errors" in retry_prompts[1]

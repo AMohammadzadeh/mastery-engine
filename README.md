@@ -132,3 +132,45 @@ port when running it alongside MCP.
 The offline MCP tests exercise the protocol with a deterministic provider.
 Live adjudication, expert depth scoring, and the retention study use the
 [adversarial evaluation rubric](evals/adversarial_eval_rubric.md).
+
+## Run the companion dashboard
+
+The dashboard uses Node.js 20.9 or newer. Its package manifest and lockfile
+are in `web/`. From the repository root, install with this command.
+
+```bash
+npm --prefix web ci
+```
+
+If you are already in `web/`, run `npm ci` there.
+
+Start the REST backend using your signed-in provider. The compilation flag grants
+consent so you can create goals and promote deferred topics from the browser.
+Set the source root to the directory containing your learning materials.
+
+```bash
+.venv/bin/python -m mastery_engine.server --provider claude --db mastery.db --source-root /absolute/path/to/sources --allow-compilation --transport rest --port 8001
+```
+
+In a second terminal, start the dashboard and open `http://127.0.0.1:3000`.
+
+```bash
+npm --prefix web run dev
+```
+
+If the REST backend runs on a different port, set `MASTERY_REST_URL` before
+starting or building the dashboard. The browser uses a same-origin Next.js
+proxy to reach the local backend.
+
+Create a goal, select an available concept, and submit a prediction to unlock
+its lesson. Use a fresh probe supplied by your tutor in the verification form.
+To test MCP alongside the dashboard, connect the client to the same absolute
+database path using the **MCP setup** tab. Use **Refresh progress** after a
+change made in the MCP client.
+
+Build and type-check the frontend with:
+
+```bash
+npm --prefix web run build
+npm --prefix web run typecheck
+```
